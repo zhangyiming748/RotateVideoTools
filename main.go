@@ -1,12 +1,13 @@
 // Package main 提供 RotateVideoTools 的 Windows 图形界面。
 // 界面直接用 Win32 API 实现,不依赖第三方 GUI 库,只调用 core.RotateVideos 完成实际工作。
 // 视觉风格全部使用系统自带能力:comctl32 v6 视觉样式(见 app.manifest)、
-// DWM 圆角与亚克力/云母毛玻璃、GDI 自绘圆角按钮。
+// DWM 圆角窗口、浅色标题栏;文字与卡片由 GDI 在实底渐变上绘制,保证高分屏下依然清晰。
 package main
 
 import (
 	"io"
 	"log"
+	"math"
 	"os"
 	"runtime"
 	"strings"
@@ -59,6 +60,8 @@ const (
 	wsCaption      = 0x00C00000
 	wsSysMenu      = 0x00080000
 	wsMinimizeBox  = 0x00020000
+	wsMaximizeBox  = 0x00010000
+	wsThickFrame   = 0x00040000
 	wsChild        = 0x40000000
 	wsVisible      = 0x10000000
 	wsTabStop      = 0x00010000
@@ -86,8 +89,11 @@ const (
 // 消息与通知码
 const (
 	wmSetFont        = 0x0030
+	wmSize           = 0x0005
 	wmDestroy        = 0x0002
 	wmPaint          = 0x000F
+	wmGetMinMaxInfo  = 0x0024
+	wmDpiChanged     = 0x02E0
 	wmEraseBkgnd     = 0x0014
 	wmDrawItem       = 0x002B
 	wmMouseMove      = 0x0200
@@ -95,6 +101,7 @@ const (
 	wmPrintClient    = 0x0318
 	wmCommand        = 0x0111
 	wmVScroll        = 0x0115
+	sizeMinimized    = 0x0001
 	wmCtlColorBtn    = 0x0135
 	wmCtlColorStatic = 0x0138
 	sbBottom         = 7
@@ -113,6 +120,11 @@ const (
 // 其它 Win32 常量
 const (
 	cwUseDefault        = 0x80000000
+	swpNoZOrder         = 0x0004
+	swpNoActivate       = 0x0010
+	spiGetWorkArea      = 0x0030
+	logPixelsX          = 88
+	baseDpi             = 96
 	swShow              = 5
 	swHide              = 0
 	idcArrow            = 32512
@@ -142,16 +154,13 @@ const (
 	dtSingleLine         = 0x0020
 	dtNoPrefix           = 0x0800
 	gradientFillVertical = 1
-	dwmwaDarkMode        = 20   // DWMWA_USE_IMMERSIVE_DARK_MODE
-	dwmwaCorner          = 33   // DWMWA_WINDOW_CORNER_PREFERENCE
-	dwmwaBackdrop        = 38   // DWMWA_SYSTEMBACKDROP_TYPE
-	dwmwaMica            = 1029 // Win11 21H2 的过渡属性
+	dwmwaDarkMode        = 20 // DWMWA_USE_IMMERSIVE_DARK_MODE
+	dwmwaCorner          = 33 // DWMWA_WINDOW_CORNER_PREFERENCE
 	dwmcpRound           = 2
-	dwmSbtAcrylic        = 3 // 桌面亚克力
 	win11Build           = 22000
 )
 
-// 界面布局
+// 界面基准尺寸(96 DPI 下的逻辑像素),实际布局按屏幕 DPI 缩放后计算
 const (
 	clientWidth  = 640
 	clientHeight = 536
@@ -203,7 +212,13 @@ var (
 	procLoadImage           = user32.NewProc("LoadImageW")
 	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
 	procAdjustWindowRect    = user32.NewProc("AdjustWindowRect")
-	procSetProcessDPIAware  = user32.NewProc("SetProcessDPIAware")
+	procGetClientRect       = user32.NewProc("GetClientRect")
+	procSetWindowPos        = user32.NewProc("SetWindowPos")
+	procGetDC               = user32.NewProc("GetDC")
+	procReleaseDC           = user32.NewProc("ReleaseDC")
+	procGetDpiForWindow     = user32.NewProc("GetDpiForWindow")
+	procGetDpiForSystem     = user32.NewProc("GetDpiForSystem")
+	procSystemParameters    = user32.NewProc("SystemParametersInfoW")
 	procSetFocus            = user32.NewProc("SetFocus")
 	procIsDialogMessage     = user32.NewProc("IsDialogMessageW")
 	procTrackMouseEvent     = user32.NewProc("TrackMouseEvent")
@@ -212,6 +227,7 @@ var (
 
 	procCreateFont       = gdi32.NewProc("CreateFontW")
 	procCreatePen        = gdi32.NewProc("CreatePen")
+	procGetDeviceCaps    = gdi32.NewProc("GetDeviceCaps")
 	procCreateSolidBrush = gdi32.NewProc("CreateSolidBrush")
 	procSelectObject     = gdi32.NewProc("SelectObject")
 	procDeleteObject     = gdi32.NewProc("DeleteObject")
@@ -231,7 +247,6 @@ var (
 	procRtlGetVersion    = ntdll.NewProc("RtlGetVersion")
 
 	procDwmSetWindowAttribute = dwmapi.NewProc("DwmSetWindowAttribute")
-	procDwmExtendFrame        = dwmapi.NewProc("DwmExtendFrameIntoClientArea")
 
 	procGradientFill = msimg32.NewProc("GradientFill")
 
@@ -255,24 +270,18 @@ var (
 	startHwnd      uintptr
 	logHwnd        uintptr
 	running        bool
-	glassEnabled   bool // 是否成功启用毛玻璃;失败时退回实底
 )
 
-// 两个旋转方向选项的卡片,在 WM_PAINT 中绘制
-var optionCards = []winRect{
-	{28, 172, 312, 268},
-	{328, 172, 612, 268},
-}
-
-// 直接绘制的静态文字占据的矩形
+// 当前缩放比例:uiDpi 为窗口所在显示器的 DPI,uiScale 为相对 96 DPI 的倍数
 var (
-	titleRect     = winRect{28, 12, 460, 46}
-	subtitleRect  = winRect{28, 48, 560, 68}
-	pathLabelRect = winRect{28, 90, 220, 110}
-	hintRightRect = winRect{48, 220, 298, 240}
-	hintLeftRect  = winRect{348, 220, 598, 240}
-	logLabelRect  = winRect{28, 358, 220, 378}
+	uiDpi      uint32  = baseDpi
+	uiScale    float64 = 1
+	minWindowW int32
+	minWindowH int32
 )
+
+// lay 保存当前客户区尺寸下各控件与文字的位置,WM_SIZE、WM_DPICHANGED 时重新计算
+var lay uiLayout
 
 // 自绘按钮的悬停状态与原始窗口过程
 var (
@@ -288,6 +297,35 @@ var (
 
 type winRect struct {
 	left, top, right, bottom int32
+}
+
+type point struct {
+	x, y int32
+}
+
+// minMaxInfo 对应 MINMAXINFO,用于限制窗口最小尺寸
+type minMaxInfo struct {
+	ptReserved     point
+	ptMaxSize      point
+	ptMaxPosition  point
+	ptMinTrackSize point
+	ptMaxTrackSize point
+}
+
+// uiLayout 保存一个客户区尺寸下所有控件与文字的位置
+type uiLayout struct {
+	client    winRect
+	title     winRect
+	subtitle  winRect
+	pathLabel winRect
+	edit      winRect
+	browse    winRect
+	cards     [2]winRect
+	radios    [2]winRect
+	hints     [2]winRect
+	start     winRect
+	logLabel  winRect
+	log       winRect
 }
 
 type wndClassEx struct {
@@ -345,10 +383,6 @@ type drawItemStruct struct {
 	hdc        uintptr
 	rcItem     winRect
 	itemData   uintptr
-}
-
-type marginStruct struct {
-	cxLeft, cxRight, cyTop, cyBottom int32
 }
 
 type triVertex struct {
@@ -412,9 +446,6 @@ func main() {
 	hideOwnConsole()
 
 	procCoInitialize.Call(0)
-	if procSetProcessDPIAware.Find() == nil {
-		procSetProcessDPIAware.Call()
-	}
 
 	hInstance, _, _ := procGetModuleHandle.Call(0)
 	instanceHandle = hInstance
@@ -422,10 +453,8 @@ func main() {
 	cursor, _, _ := procLoadCursor.Call(0, idcArrow)
 	icon := loadAppIcon(smCxIcon)
 	iconSm := loadAppIcon(smCxSmIcon)
-	fontTitle = createFont(-26, fwSemiBold)
-	fontBody = createFont(-15, fwNormal)
-	fontSmall = createFont(-13, fwNormal)
-	fontButton = createFont(-16, fwSemiBold)
+	// 先按系统 DPI 定出缩放比例和窗口大小,窗口创建后再用所在显示器的 DPI 校正一次
+	setDpi(systemDpi())
 	whiteBrush, _, _ = procCreateSolidBrush.Call(clrWhite)
 
 	wc := wndClassEx{
@@ -443,9 +472,19 @@ func main() {
 		log.Fatalf("注册窗口类失败:%v\n", err)
 	}
 
-	style := uintptr(wsCaption | wsSysMenu | wsMinimizeBox)
-	windowRect := winRect{0, 0, clientWidth, clientHeight}
+	style := windowStyle()
+	windowRect := winRect{0, 0, sc(clientWidth), sc(clientHeight)}
 	procAdjustWindowRect.Call(uintptr(unsafe.Pointer(&windowRect)), style, 0)
+	// 高缩放下按基准尺寸算出的窗口可能超出屏幕,收紧到工作区内
+	winW := windowRect.right - windowRect.left
+	winH := windowRect.bottom - windowRect.top
+	work := workArea()
+	if work.right-work.left < winW {
+		winW = work.right - work.left
+	}
+	if work.bottom-work.top < winH {
+		winH = work.bottom - work.top
+	}
 
 	title, _ := syscall.UTF16PtrFromString(windowTitle)
 	mainHwnd, _, _ = procCreateWindowEx.Call(
@@ -454,8 +493,7 @@ func main() {
 		uintptr(unsafe.Pointer(title)),
 		style|wsClipChildren,
 		cwUseDefault, cwUseDefault,
-		uintptr(windowRect.right-windowRect.left),
-		uintptr(windowRect.bottom-windowRect.top),
+		uintptr(winW), uintptr(winH),
 		0, 0, hInstance, 0,
 	)
 	if mainHwnd == 0 {
@@ -463,7 +501,11 @@ func main() {
 	}
 
 	applyModernEffects(mainHwnd)
+	if d := windowDpi(mainHwnd); d != uiDpi {
+		setDpi(d)
+	}
 	createControls()
+	applyLayout()
 	procShowWindow.Call(mainHwnd, swShow)
 	procUpdateWindow.Call(mainHwnd)
 	procSetFocus.Call(editHwnd)
@@ -511,16 +553,174 @@ func loadAppIcon(sizeMetric uintptr) uintptr {
 	return icon
 }
 
-// createFont 创建界面使用的字体,size 为负值表示字符高度
+// createFont 创建界面使用的字体,size 为负值表示字符高度(96 DPI 下的逻辑值,内部按 DPI 放大)
 func createFont(size int32, weight int32) uintptr {
 	face, _ := syscall.UTF16PtrFromString("Microsoft YaHei UI")
 	font, _, _ := procCreateFont.Call(
-		uintptr(size), 0, 0, 0,
+		uintptr(sc(size)), 0, 0, 0,
 		uintptr(weight), 0, 0, 0,
 		defaultCharset, 0, 0, clearTypeQuality, 0,
 		uintptr(unsafe.Pointer(face)),
 	)
 	return font
+}
+
+// sc 把 96 DPI 下的逻辑像素换算成当前 DPI 下的物理像素
+func sc(v int32) int32 {
+	return int32(math.Round(float64(v) * uiScale))
+}
+
+// windowStyle 主窗口的样式:可调整大小、可最大化,但不出现在任务栏之外的行为差异
+func windowStyle() uintptr {
+	return wsCaption | wsSysMenu | wsMinimizeBox | wsMaximizeBox | wsThickFrame
+}
+
+// systemDpi 返回系统 DPI;Win10 1607 之前没有 GetDpiForSystem,改用屏幕 DC 的 LOGPIXELSX
+func systemDpi() uint32 {
+	if procGetDpiForSystem.Find() == nil {
+		if d, _, _ := procGetDpiForSystem.Call(); d != 0 {
+			return uint32(d)
+		}
+	}
+	hdc, _, _ := procGetDC.Call(0)
+	if hdc == 0 {
+		return baseDpi
+	}
+	defer procReleaseDC.Call(0, hdc)
+	d, _, _ := procGetDeviceCaps.Call(hdc, logPixelsX)
+	if d == 0 {
+		return baseDpi
+	}
+	return uint32(d)
+}
+
+// windowDpi 返回窗口当前所在显示器的 DPI
+func windowDpi(hwnd uintptr) uint32 {
+	if procGetDpiForWindow.Find() == nil {
+		if d, _, _ := procGetDpiForWindow.Call(hwnd); d != 0 {
+			return uint32(d)
+		}
+	}
+	return systemDpi()
+}
+
+// setDpi 应用新的缩放比例,并重建字体、更新最小窗口尺寸
+func setDpi(d uint32) {
+	if d == 0 {
+		d = baseDpi
+	}
+	uiDpi = d
+	uiScale = float64(d) / baseDpi
+	rebuildFonts()
+	updateMinSize()
+}
+
+// rebuildFonts 按当前 DPI 重新创建字体,并套用到已经存在的控件上
+func rebuildFonts() {
+	for _, old := range []uintptr{fontTitle, fontBody, fontSmall, fontButton} {
+		if old != 0 {
+			procDeleteObject.Call(old)
+		}
+	}
+	fontTitle = createFont(-28, fwSemiBold)
+	fontBody = createFont(-16, fwNormal)
+	fontSmall = createFont(-14, fwNormal)
+	fontButton = createFont(-16, fwSemiBold)
+
+	for _, hwnd := range []uintptr{editHwnd, rightHwnd, leftHwnd, logHwnd} {
+		if hwnd != 0 {
+			procSendMessage.Call(hwnd, wmSetFont, fontBody, 1)
+		}
+	}
+	for _, hwnd := range []uintptr{browseHwnd, startHwnd} {
+		if hwnd != 0 {
+			procSendMessage.Call(hwnd, wmSetFont, fontButton, 1)
+		}
+	}
+}
+
+// updateMinSize 计算窗口最小尺寸,保证高缩放下布局不会被压扁
+func updateMinSize() {
+	r := winRect{0, 0, sc(clientWidth), sc(clientHeight)}
+	procAdjustWindowRect.Call(uintptr(unsafe.Pointer(&r)), windowStyle(), 0)
+	minWindowW = r.right - r.left
+	minWindowH = r.bottom - r.top
+}
+
+// workArea 返回主显示器工作区(不含任务栏),用于限制初始窗口尺寸
+func workArea() winRect {
+	var r winRect
+	if ret, _, _ := procSystemParameters.Call(spiGetWorkArea, 0, uintptr(unsafe.Pointer(&r)), 0); ret == 0 {
+		return winRect{0, 0, sc(clientWidth), sc(clientHeight)}
+	}
+	return r
+}
+
+// computeLayout 按客户区大小算出所有控件的位置,尺寸全部经过 DPI 缩放
+func computeLayout(cx, cy int32) uiLayout {
+	pad := sc(28)
+	gap := sc(12)
+	var l uiLayout
+	l.client = winRect{0, 0, cx, cy}
+	l.title = winRect{pad, sc(8), cx - pad, sc(48)}
+	l.subtitle = winRect{pad, sc(48), cx - pad, sc(68)}
+	l.pathLabel = winRect{pad, sc(90), cx - pad, sc(110)}
+
+	right := cx - pad
+	l.browse = winRect{right - sc(120), sc(116), right, sc(150)}
+	l.edit = winRect{pad, sc(116), l.browse.left - gap, sc(150)}
+
+	cardGap := sc(16)
+	cardWidth := (cx - pad*2 - cardGap) / 2
+	l.cards[0] = winRect{pad, sc(172), pad + cardWidth, sc(268)}
+	l.cards[1] = winRect{l.cards[0].right + cardGap, sc(172), l.cards[0].right + cardGap + cardWidth, sc(268)}
+	for i, card := range l.cards {
+		l.radios[i] = winRect{card.left + sc(20), sc(190), card.right - sc(20), sc(216)}
+		l.hints[i] = winRect{card.left + sc(20), sc(220), card.right - sc(20), sc(240)}
+	}
+
+	startWidth := sc(300)
+	l.start = winRect{(cx - startWidth) / 2, sc(292), (cx-startWidth)/2 + startWidth, sc(340)}
+	l.logLabel = winRect{pad, sc(358), cx - pad, sc(378)}
+	// 日志框占据剩余高度,窗口最大化时自然变高
+	l.log = winRect{pad, sc(382), cx - pad, cy - pad}
+	if l.log.bottom-l.log.top < sc(60) {
+		l.log.bottom = l.log.top + sc(60)
+	}
+	return l
+}
+
+// applyLayout 读取当前客户区大小,重新计算布局并摆放控件
+func applyLayout() {
+	if mainHwnd == 0 {
+		return
+	}
+	var rc winRect
+	procGetClientRect.Call(mainHwnd, uintptr(unsafe.Pointer(&rc)))
+	if rc.right <= 0 || rc.bottom <= 0 {
+		return
+	}
+	lay = computeLayout(rc.right, rc.bottom)
+
+	moveControl(editHwnd, lay.edit)
+	moveControl(browseHwnd, lay.browse)
+	moveControl(rightHwnd, lay.radios[0])
+	moveControl(leftHwnd, lay.radios[1])
+	moveControl(startHwnd, lay.start)
+	moveControl(logHwnd, lay.log)
+	procInvalidateRect.Call(mainHwnd, 0, 1)
+}
+
+// moveControl 把控件移动到布局矩形上
+func moveControl(hwnd uintptr, r winRect) {
+	if hwnd == 0 {
+		return
+	}
+	procSetWindowPos.Call(hwnd, 0,
+		uintptr(r.left), uintptr(r.top),
+		uintptr(r.right-r.left), uintptr(r.bottom-r.top),
+		swpNoZOrder|swpNoActivate,
+	)
 }
 
 // windowsBuild 返回系统内部版本号,用于判断可用的 DWM 特性
@@ -532,9 +732,10 @@ func windowsBuild() uint32 {
 	return 0
 }
 
-// applyModernEffects 打开系统原生的现代视觉效果:
-// Win11 启用圆角窗口 + DWM 亚克力材质;Win10 没有可用于 GDI 界面的原生材质接口,
-// 改用自绘的浅色渐变背景。
+// applyModernEffects 打开系统原生的现代视觉效果:Win11 启用圆角窗口,界面固定浅色标题栏。
+// 工作区始终用自绘的浅色渐变实底填充:一旦让 DWM 把工作区做成透明材质
+// (DwmExtendFrameIntoClientArea),GDI 画出的文字和色块就会参与 alpha 合成,
+// 半透明像素让文字发虚、颜色被冲淡,高缩放下几乎无法阅读,所以这里不做毛玻璃。
 func applyModernEffects(hwnd uintptr) {
 	// 界面整体采用浅色设计,固定浅色标题栏,避免系统深色模式下黑白割裂
 	light := int32(0)
@@ -546,35 +747,23 @@ func applyModernEffects(hwnd uintptr) {
 
 	corner := int32(dwmcpRound)
 	procDwmSetWindowAttribute.Call(hwnd, dwmwaCorner, uintptr(unsafe.Pointer(&corner)), unsafe.Sizeof(corner))
-
-	backdrop := int32(dwmSbtAcrylic)
-	if hr, _, _ := procDwmSetWindowAttribute.Call(hwnd, dwmwaBackdrop, uintptr(unsafe.Pointer(&backdrop)), unsafe.Sizeof(backdrop)); int32(hr) < 0 {
-		// Win11 21H2 还没有 SYSTEMBACKDROP_TYPE,改用当时的 MICA_EFFECT
-		on := int32(1)
-		if hr, _, _ = procDwmSetWindowAttribute.Call(hwnd, dwmwaMica, uintptr(unsafe.Pointer(&on)), unsafe.Sizeof(on)); int32(hr) < 0 {
-			return
-		}
-	}
-	// 把工作区整体交给 DWM 渲染材质,窗口自身不再填充背景
-	margins := marginStruct{-1, -1, -1, -1}
-	procDwmExtendFrame.Call(hwnd, uintptr(unsafe.Pointer(&margins)))
-	glassEnabled = true
 }
 
 // createControls 创建路径输入框、浏览按钮、方向单选按钮、开始按钮和日志窗口。
 // 标题、说明文字等静态文本直接在 WM_PAINT 里绘制,避免控件背景把毛玻璃盖住。
+// 控件先以零尺寸创建,位置统一由 applyLayout 按当前 DPI 摆放。
 func createControls() {
-	editHwnd = newControl("EDIT", "", wsChild|wsVisible|wsTabStop|esAutoHScroll, wsExClientEdge, 28, 116, 452, 34, idPathEdit)
-	browseHwnd = newControlFont("BUTTON", btnBrowse, wsChild|wsVisible|wsTabStop|bsOwnerDraw, 0, 492, 116, 120, 34, idBrowseButton, fontButton)
+	editHwnd = newControl("EDIT", "", wsChild|wsVisible|wsTabStop|esAutoHScroll, wsExClientEdge, 0, 0, 0, 0, idPathEdit)
+	browseHwnd = newControlFont("BUTTON", btnBrowse, wsChild|wsVisible|wsTabStop|bsOwnerDraw, 0, 0, 0, 0, 0, idBrowseButton, fontButton)
 
-	rightHwnd = newControl("BUTTON", labelRight, wsChild|wsVisible|wsTabStop|bsAutoRadioButton, 0, 48, 190, 250, 26, idRightRadio)
-	leftHwnd = newControl("BUTTON", labelLeft, wsChild|wsVisible|wsTabStop|bsAutoRadioButton, 0, 348, 190, 250, 26, idLeftRadio)
+	rightHwnd = newControl("BUTTON", labelRight, wsChild|wsVisible|wsTabStop|bsAutoRadioButton, 0, 0, 0, 0, 0, idRightRadio)
+	leftHwnd = newControl("BUTTON", labelLeft, wsChild|wsVisible|wsTabStop|bsAutoRadioButton, 0, 0, 0, 0, 0, idLeftRadio)
 
-	startHwnd = newControlFont("BUTTON", btnStart, wsChild|wsVisible|wsTabStop|bsOwnerDraw, 0, 170, 292, 300, 48, idStartButton, fontButton)
+	startHwnd = newControlFont("BUTTON", btnStart, wsChild|wsVisible|wsTabStop|bsOwnerDraw, 0, 0, 0, 0, 0, idStartButton, fontButton)
 
 	logHwnd = newControl("EDIT", "",
 		wsChild|wsVisible|wsVScroll|esMultiline|esAutoVScroll|esReadOnly,
-		wsExClientEdge, 28, 382, 584, 126, idLogWindow)
+		wsExClientEdge, 0, 0, 0, 0, idLogWindow)
 
 	procSendMessage.Call(rightHwnd, bmSetCheck, bstChecked, 0)
 	setStatus(statusIdle)
@@ -628,16 +817,26 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		}
 		procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		return 0
+	case wmSize:
+		// 最小化时客户区为 0,保持上一次布局
+		if wParam != sizeMinimized {
+			applyLayout()
+		}
+		return 0
+	case wmGetMinMaxInfo:
+		info := (*minMaxInfo)(messagePointer(lParam))
+		info.ptMinTrackSize.x = minWindowW
+		info.ptMinTrackSize.y = minWindowH
+		return 0
+	case wmDpiChanged:
+		onDpiChanged(hwnd, uint32(wParam&0xFFFF), (*winRect)(messagePointer(lParam)))
+		return 0
 	case wmPrintClient:
 		// 主题控件会用 WM_PRINTCLIENT 让父窗口画它脚下的背景
 		paintBackground(wParam)
 		return 0
 	case wmEraseBkgnd:
-		if glassEnabled {
-			// 保留 DWM 渲染的毛玻璃,窗口自己不再刷底色
-			return 1
-		}
-		fillGradient(wParam, winRect{0, 0, clientWidth, clientHeight}, clrSurfaceTop, clrSurfaceBottom)
+		fillGradient(wParam, lay.client, clrSurfaceTop, clrSurfaceBottom)
 		return 1
 	case wmCtlColorStatic, wmCtlColorBtn:
 		return controlColor(wParam, lParam)
@@ -658,6 +857,20 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	return ret
 }
 
+// onDpiChanged 窗口被拖到不同缩放的显示器时,重建字体并按系统建议的尺寸重新布局,
+// 避免窗口被位图拉伸导致文字发虚
+func onDpiChanged(hwnd uintptr, d uint32, suggested *winRect) {
+	setDpi(d)
+	if suggested != nil {
+		procSetWindowPos.Call(hwnd, 0,
+			uintptr(suggested.left), uintptr(suggested.top),
+			uintptr(suggested.right-suggested.left), uintptr(suggested.bottom-suggested.top),
+			swpNoZOrder|swpNoActivate,
+		)
+	}
+	applyLayout()
+}
+
 // controlColor 让单选按钮透出自己的背景,毛玻璃才不会被刷成色块
 func controlColor(hdc, hwnd uintptr) uintptr {
 	if hwnd == logHwnd {
@@ -673,22 +886,20 @@ func controlColor(hdc, hwnd uintptr) uintptr {
 
 // paintBackground 绘制底色与两张方向卡片
 func paintBackground(hdc uintptr) {
-	if !glassEnabled {
-		fillGradient(hdc, winRect{0, 0, clientWidth, clientHeight}, clrSurfaceTop, clrSurfaceBottom)
-	}
-	for _, card := range optionCards {
-		roundRectFill(hdc, card, cardRadius, clrCard, clrCardBorder)
+	fillGradient(hdc, lay.client, clrSurfaceTop, clrSurfaceBottom)
+	for _, card := range lay.cards {
+		roundRectFill(hdc, card, sc(cardRadius), clrCard, clrCardBorder)
 	}
 }
 
 // paintLabels 直接绘制标题、说明等静态文字,文字下面不铺任何色块
 func paintLabels(hdc uintptr) {
-	drawText(hdc, windowTitle, titleRect, fontTitle, clrTextPrimary, dtLeft)
-	drawText(hdc, appSubtitle, subtitleRect, fontSmall, clrTextSecondary, dtLeft)
-	drawText(hdc, labelPath, pathLabelRect, fontSmall, clrTextSecondary, dtLeft)
-	drawText(hdc, hintRight, hintRightRect, fontSmall, clrTextSecondary, dtLeft)
-	drawText(hdc, hintLeft, hintLeftRect, fontSmall, clrTextSecondary, dtLeft)
-	drawText(hdc, labelLog, logLabelRect, fontSmall, clrTextSecondary, dtLeft)
+	drawText(hdc, windowTitle, lay.title, fontTitle, clrTextPrimary, dtLeft)
+	drawText(hdc, appSubtitle, lay.subtitle, fontSmall, clrTextSecondary, dtLeft)
+	drawText(hdc, labelPath, lay.pathLabel, fontSmall, clrTextSecondary, dtLeft)
+	drawText(hdc, hintRight, lay.hints[0], fontSmall, clrTextSecondary, dtLeft)
+	drawText(hdc, hintLeft, lay.hints[1], fontSmall, clrTextSecondary, dtLeft)
+	drawText(hdc, labelLog, lay.logLabel, fontSmall, clrTextSecondary, dtLeft)
 }
 
 // fillGradient 自上而下绘制竖直渐变,让没有毛玻璃时的背景也有层次
@@ -746,6 +957,7 @@ func drawOwnedButton(ds *drawItemStruct) {
 		return
 	}
 	r := ds.rcItem
+	radius := sc(buttonRadius)
 	disabled := ds.itemState&odsDisabled != 0
 	pressed := ds.itemState&odsSelected != 0
 	hot := buttonHover[ds.hwndItem]
@@ -760,7 +972,7 @@ func drawOwnedButton(ds *drawItemStruct) {
 		case hot:
 			fill = clrAccentHover
 		}
-		roundRectFill(ds.hdc, r, buttonRadius, fill, fill)
+		roundRectFill(ds.hdc, r, radius, fill, fill)
 		drawText(ds.hdc, controlText(ds.hwndItem), r, fontButton, clrOnAccent, dtCenter)
 		return
 	}
@@ -772,7 +984,7 @@ func drawOwnedButton(ds *drawItemStruct) {
 	case hot:
 		fill = clrSecondaryHover
 	}
-	roundRectFill(ds.hdc, r, buttonRadius, fill, clrCardBorder)
+	roundRectFill(ds.hdc, r, radius, fill, clrCardBorder)
 	drawText(ds.hdc, controlText(ds.hwndItem), r, fontButton, clrTextPrimary, dtCenter)
 }
 
