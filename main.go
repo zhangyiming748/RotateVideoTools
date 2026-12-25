@@ -1,5 +1,7 @@
 // Package main 提供 RotateVideoTools 的 Windows 图形界面。
 // 界面直接用 Win32 API 实现,不依赖第三方 GUI 库,只调用 core.RotateVideos 完成实际工作。
+// 视觉风格全部使用系统自带能力:comctl32 v6 视觉样式(见 app.manifest)、
+// DWM 圆角与亚克力/云母毛玻璃、GDI 自绘圆角按钮。
 package main
 
 import (
@@ -16,17 +18,40 @@ import (
 )
 
 const (
-	windowTitle = "视频旋转工具"
-	btnBrowse   = "浏览"
-	btnStart    = "开始执行"
-	btnRunning  = "处理中..."
-	labelPath   = "视频文件夹:"
-	labelRight  = "顺时针旋转 90°"
-	labelLeft   = "逆时针旋转 90°"
-	statusIdle  = "等待开始,请选择文件夹后点击“开始执行”"
-	statusDone  = "执行完毕"
-	labelLog    = "运行日志:"
-	logMaxLines = 500
+	windowTitle  = "视频旋转工具"
+	appSubtitle  = "批量把文件夹里的视频旋转 90°,优先使用显卡硬件编码"
+	btnBrowse    = "浏览"
+	btnStart     = "开始执行"
+	btnRunning   = "处理中..."
+	labelPath    = "视频文件夹"
+	labelRight   = "顺时针旋转 90°"
+	hintRight    = "画面顶部会转到右侧"
+	labelLeft    = "逆时针旋转 90°"
+	hintLeft     = "画面顶部会转到左侧"
+	labelLog     = "运行日志"
+	statusIdle   = "等待开始,请选择文件夹后点击“开始执行”"
+	statusDone   = "执行完毕"
+	logMaxLines  = 500
+	cardRadius   = 10
+	buttonRadius = 8
+)
+
+// 界面配色,COLORREF 为 0x00BBGGRR
+const (
+	clrTextPrimary    = 0x00202020
+	clrTextSecondary  = 0x006B6B6B
+	clrOnAccent       = 0x00FFFFFF
+	clrAccent         = 0x005FAC23 // #23AC5F 绿色主按钮
+	clrAccentHover    = 0x0070BE2F // #2FBE70
+	clrAccentPressed  = 0x004B8917 // #17894B
+	clrAccentDisabled = 0x00BCBCBC
+	clrCard           = 0x00FFFFFF
+	clrCardBorder     = 0x00E6E6E6
+	clrSurfaceTop     = 0x00FFFDFC // 没有毛玻璃时的背景渐变:上浅下深的冷白
+	clrSurfaceBottom  = 0x00F7F1ED
+	clrSecondaryHover = 0x00F8F8F8
+	clrSecondaryDown  = 0x00EDEDED
+	clrWhite          = 0x00FFFFFF
 )
 
 // 窗口样式
@@ -37,8 +62,6 @@ const (
 	wsChild        = 0x40000000
 	wsVisible      = 0x10000000
 	wsTabStop      = 0x00010000
-	wsBorder       = 0x00800000
-	wsGroup        = 0x00020000
 	wsClipChildren = 0x02000000
 	wsExClientEdge = 0x00000200
 )
@@ -50,7 +73,7 @@ const (
 	esAutoVScroll     = 0x0040
 	esReadOnly        = 0x0800
 	bsAutoRadioButton = 0x00000009
-	ssCenterImage     = 0x0200
+	bsOwnerDraw       = 0x0000000B
 	wsVScroll         = 0x00200000
 )
 
@@ -62,20 +85,29 @@ const (
 
 // 消息与通知码
 const (
-	wmSetFont    = 0x0030
-	wmDestroy    = 0x0002
-	wmPaint      = 0x000F
-	wmCommand    = 0x0111
-	wmVScroll    = 0x0115
-	sbBottom     = 7
-	wmApp        = 0x8000
-	wmRunDone    = wmApp + 1 // 旋转任务结束
-	wmLogLine    = wmApp + 2 // 有一条日志需要显示到状态栏
-	bmGetCheck   = 0x00F0
-	bmSetCheck   = 0x00F1
-	bstChecked   = 1
-	bstUnchecked = 0
-	bnClicked    = 0
+	wmSetFont        = 0x0030
+	wmDestroy        = 0x0002
+	wmPaint          = 0x000F
+	wmEraseBkgnd     = 0x0014
+	wmDrawItem       = 0x002B
+	wmMouseMove      = 0x0200
+	wmMouseLeave     = 0x02A3
+	wmPrintClient    = 0x0318
+	wmCommand        = 0x0111
+	wmVScroll        = 0x0115
+	wmCtlColorBtn    = 0x0135
+	wmCtlColorStatic = 0x0138
+	sbBottom         = 7
+	wmApp            = 0x8000
+	wmRunDone        = wmApp + 1 // 旋转任务结束
+	wmLogLine        = wmApp + 2 // 有一条日志需要显示到状态栏
+	bmGetCheck       = 0x00F0
+	bmSetCheck       = 0x00F1
+	bstChecked       = 1
+	bstUnchecked     = 0
+	bnClicked        = 0
+	odsSelected      = 0x0001
+	odsDisabled      = 0x0004
 )
 
 // 其它 Win32 常量
@@ -83,22 +115,46 @@ const (
 	cwUseDefault        = 0x80000000
 	swShow              = 5
 	swHide              = 0
-	colorWindow         = 5
 	idcArrow            = 32512
 	idiApplication      = 32512
+	imageIcon           = 1
+	lrDefaultColor      = 0
+	smCxIcon            = 11
+	smCyIcon            = 12
+	smCxSmIcon          = 49
+	smCySmIcon          = 50
 	fwNormal            = 400
+	fwSemiBold          = 600
 	defaultCharset      = 1
+	clearTypeQuality    = 5
 	psSolid             = 0
-	clrFrame            = 0x00A0A0A0 // COLORREF 为 0x00BBGGRR
 	mbIconWarning       = 0x00000030
 	bifReturnOnlyFSDirs = 0x00000001
 	bifNewDialogStyle   = 0x00000040
+
+	bkTransparent        = 1
+	nullBrush            = 5
+	gwlpWndProc          = ^uintptr(3) // GWLP_WNDPROC = -4
+	tmeLeave             = 0x00000002
+	dtLeft               = 0x0000
+	dtCenter             = 0x0001
+	dtVCenter            = 0x0004
+	dtSingleLine         = 0x0020
+	dtNoPrefix           = 0x0800
+	gradientFillVertical = 1
+	dwmwaDarkMode        = 20   // DWMWA_USE_IMMERSIVE_DARK_MODE
+	dwmwaCorner          = 33   // DWMWA_WINDOW_CORNER_PREFERENCE
+	dwmwaBackdrop        = 38   // DWMWA_SYSTEMBACKDROP_TYPE
+	dwmwaMica            = 1029 // Win11 21H2 的过渡属性
+	dwmcpRound           = 2
+	dwmSbtAcrylic        = 3 // 桌面亚克力
+	win11Build           = 22000
 )
 
 // 界面布局
 const (
-	clientWidth  = 620
-	clientHeight = 430
+	clientWidth  = 640
+	clientHeight = 536
 )
 
 // 控件 ID
@@ -117,10 +173,14 @@ var (
 	shell32  = syscall.NewLazyDLL("shell32.dll")
 	ole32    = syscall.NewLazyDLL("ole32.dll")
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
+	ntdll    = syscall.NewLazyDLL("ntdll.dll")
+	dwmapi   = syscall.NewLazyDLL("dwmapi.dll")
+	msimg32  = syscall.NewLazyDLL("msimg32.dll")
 
 	procRegisterClassEx     = user32.NewProc("RegisterClassExW")
 	procCreateWindowEx      = user32.NewProc("CreateWindowExW")
 	procDefWindowProc       = user32.NewProc("DefWindowProcW")
+	procCallWindowProc      = user32.NewProc("CallWindowProcW")
 	procGetMessage          = user32.NewProc("GetMessageW")
 	procTranslateMessage    = user32.NewProc("TranslateMessage")
 	procDispatchMessage     = user32.NewProc("DispatchMessageW")
@@ -130,24 +190,35 @@ var (
 	procSetWindowText       = user32.NewProc("SetWindowTextW")
 	procGetWindowText       = user32.NewProc("GetWindowTextW")
 	procGetWindowTextLength = user32.NewProc("GetWindowTextLengthW")
+	procSetWindowLongPtr    = user32.NewProc("SetWindowLongPtrW")
 	procEnableWindow        = user32.NewProc("EnableWindow")
 	procShowWindow          = user32.NewProc("ShowWindow")
 	procUpdateWindow        = user32.NewProc("UpdateWindow")
+	procInvalidateRect      = user32.NewProc("InvalidateRect")
 	procMessageBox          = user32.NewProc("MessageBoxW")
 	procBeginPaint          = user32.NewProc("BeginPaint")
 	procEndPaint            = user32.NewProc("EndPaint")
 	procLoadCursor          = user32.NewProc("LoadCursorW")
 	procLoadIcon            = user32.NewProc("LoadIconW")
+	procLoadImage           = user32.NewProc("LoadImageW")
+	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
 	procAdjustWindowRect    = user32.NewProc("AdjustWindowRect")
 	procSetProcessDPIAware  = user32.NewProc("SetProcessDPIAware")
 	procSetFocus            = user32.NewProc("SetFocus")
 	procIsDialogMessage     = user32.NewProc("IsDialogMessageW")
+	procTrackMouseEvent     = user32.NewProc("TrackMouseEvent")
+	procDrawText            = user32.NewProc("DrawTextW")
+	procFillRect            = user32.NewProc("FillRect")
 
-	procCreateFont   = gdi32.NewProc("CreateFontW")
-	procCreatePen    = gdi32.NewProc("CreatePen")
-	procSelectObject = gdi32.NewProc("SelectObject")
-	procDeleteObject = gdi32.NewProc("DeleteObject")
-	procRectangle    = gdi32.NewProc("Rectangle")
+	procCreateFont       = gdi32.NewProc("CreateFontW")
+	procCreatePen        = gdi32.NewProc("CreatePen")
+	procCreateSolidBrush = gdi32.NewProc("CreateSolidBrush")
+	procSelectObject     = gdi32.NewProc("SelectObject")
+	procDeleteObject     = gdi32.NewProc("DeleteObject")
+	procGetStockObject   = gdi32.NewProc("GetStockObject")
+	procRoundRect        = gdi32.NewProc("RoundRect")
+	procSetBkMode        = gdi32.NewProc("SetBkMode")
+	procSetTextColor     = gdi32.NewProc("SetTextColor")
 
 	procSHBrowseForFolder   = shell32.NewProc("SHBrowseForFolderW")
 	procSHGetPathFromIDList = shell32.NewProc("SHGetPathFromIDListW")
@@ -157,12 +228,25 @@ var (
 	procGetModuleHandle  = kernel32.NewProc("GetModuleHandleW")
 	procAllocConsole     = kernel32.NewProc("AllocConsole")
 	procGetConsoleWindow = kernel32.NewProc("GetConsoleWindow")
+	procRtlGetVersion    = ntdll.NewProc("RtlGetVersion")
+
+	procDwmSetWindowAttribute = dwmapi.NewProc("DwmSetWindowAttribute")
+	procDwmExtendFrame        = dwmapi.NewProc("DwmExtendFrameIntoClientArea")
+
+	procGradientFill = msimg32.NewProc("GradientFill")
+
+	// 按钮子类化回调必须一直存活,否则会被垃圾回收
+	buttonProc = syscall.NewCallback(subclassButtonProc)
 )
 
 // 窗口与控件句柄
 var (
 	instanceHandle uintptr
-	uiFont         uintptr
+	fontTitle      uintptr
+	fontBody       uintptr
+	fontSmall      uintptr
+	fontButton     uintptr
+	whiteBrush     uintptr
 	mainHwnd       uintptr
 	editHwnd       uintptr
 	browseHwnd     uintptr
@@ -171,13 +255,30 @@ var (
 	startHwnd      uintptr
 	logHwnd        uintptr
 	running        bool
+	glassEnabled   bool // 是否成功启用毛玻璃;失败时退回实底
 )
 
-// 两个旋转方向选项的矩形框,在 WM_PAINT 中绘制
-var optionBoxes = []winRect{
-	{30, 72, 300, 168},
-	{320, 72, 590, 168},
+// 两个旋转方向选项的卡片,在 WM_PAINT 中绘制
+var optionCards = []winRect{
+	{28, 172, 312, 268},
+	{328, 172, 612, 268},
 }
+
+// 直接绘制的静态文字占据的矩形
+var (
+	titleRect     = winRect{28, 12, 460, 46}
+	subtitleRect  = winRect{28, 48, 560, 68}
+	pathLabelRect = winRect{28, 90, 220, 110}
+	hintRightRect = winRect{48, 220, 298, 240}
+	hintLeftRect  = winRect{348, 220, 598, 240}
+	logLabelRect  = winRect{28, 358, 220, 378}
+)
+
+// 自绘按钮的悬停状态与原始窗口过程
+var (
+	buttonHover    = map[uintptr]bool{}
+	buttonOrigProc = map[uintptr]uintptr{}
+)
 
 // 滚动日志窗口保存的内容
 var (
@@ -233,6 +334,48 @@ type browseInfo struct {
 	iImage         int32
 }
 
+type drawItemStruct struct {
+	ctlType    uint32
+	ctlID      uint32
+	itemID     uint32
+	itemAction uint32
+	itemState  uint32
+	_          uint32 // 64 位下的对齐填充
+	hwndItem   uintptr
+	hdc        uintptr
+	rcItem     winRect
+	itemData   uintptr
+}
+
+type marginStruct struct {
+	cxLeft, cxRight, cyTop, cyBottom int32
+}
+
+type triVertex struct {
+	x, y                    int32
+	red, green, blue, alpha uint16
+}
+
+type gradientRect struct {
+	upperLeft, lowerRight uint32
+}
+
+type trackMouseEvent struct {
+	cbSize      uint32
+	dwFlags     uint32
+	hwndTrack   uintptr
+	dwHoverTime uint32
+}
+
+type osVersionInfo struct {
+	size         uint32
+	majorVersion uint32
+	minorVersion uint32
+	buildNumber  uint32
+	platformID   uint32
+	csdVersion   [128]uint16
+}
+
 // statusWriter 把 core 包产生的日志同步到最后一行日志上,由窗口线程刷新到状态栏
 type statusWriter struct{}
 
@@ -277,18 +420,23 @@ func main() {
 	instanceHandle = hInstance
 	className, _ := syscall.UTF16PtrFromString("RotateVideoToolsWindow")
 	cursor, _, _ := procLoadCursor.Call(0, idcArrow)
-	icon, _, _ := procLoadIcon.Call(0, idiApplication)
-	uiFont = createUIFont()
+	icon := loadAppIcon(smCxIcon)
+	iconSm := loadAppIcon(smCxSmIcon)
+	fontTitle = createFont(-26, fwSemiBold)
+	fontBody = createFont(-15, fwNormal)
+	fontSmall = createFont(-13, fwNormal)
+	fontButton = createFont(-16, fwSemiBold)
+	whiteBrush, _, _ = procCreateSolidBrush.Call(clrWhite)
 
 	wc := wndClassEx{
-		style:         csHRedraw | csVRedraw,
-		lpfnWndProc:   syscall.NewCallback(wndProc),
-		hInstance:     hInstance,
-		hIcon:         icon,
-		hCursor:       cursor,
-		hbrBackground: colorWindow + 1,
+		style:       csHRedraw | csVRedraw,
+		lpfnWndProc: syscall.NewCallback(wndProc),
+		hInstance:   hInstance,
+		hIcon:       icon,
+		hCursor:     cursor,
+		// 背景由窗口自己绘制,不使用系统画刷,避免毛玻璃区域被刷成实色
 		lpszClassName: className,
-		hIconSm:       icon,
+		hIconSm:       iconSm,
 	}
 	wc.cbSize = uint32(unsafe.Sizeof(wc))
 	if ret, _, err := procRegisterClassEx.Call(uintptr(unsafe.Pointer(&wc))); ret == 0 {
@@ -314,6 +462,7 @@ func main() {
 		log.Fatalf("创建主窗口失败\n")
 	}
 
+	applyModernEffects(mainHwnd)
 	createControls()
 	procShowWindow.Call(mainHwnd, swShow)
 	procUpdateWindow.Call(mainHwnd)
@@ -348,37 +497,96 @@ func hideOwnConsole() {
 	}
 }
 
-// createUIFont 创建界面统一使用的字体
-func createUIFont() uintptr {
+// loadAppIcon 从内嵌资源里按指定尺寸加载应用图标,取不到时退回系统默认图标
+func loadAppIcon(sizeMetric uintptr) uintptr {
+	size, _, _ := procGetSystemMetrics.Call(sizeMetric)
+	// 图标组的资源 ID 由 rsrc 分配(与清单共存时从 2 开始),这里依次尝试几个 ID,
+	// 避免改动资源内容后编号变化导致图标静默丢失
+	for id := uintptr(1); id <= 4; id++ {
+		if icon, _, _ := procLoadImage.Call(instanceHandle, id, imageIcon, size, size, lrDefaultColor); icon != 0 {
+			return icon
+		}
+	}
+	icon, _, _ := procLoadIcon.Call(0, idiApplication)
+	return icon
+}
+
+// createFont 创建界面使用的字体,size 为负值表示字符高度
+func createFont(size int32, weight int32) uintptr {
 	face, _ := syscall.UTF16PtrFromString("Microsoft YaHei UI")
-	fontHeight := int32(-15)
 	font, _, _ := procCreateFont.Call(
-		uintptr(fontHeight), 0, 0, 0,
-		fwNormal, 0, 0, 0,
-		defaultCharset, 0, 0, 0, 0,
+		uintptr(size), 0, 0, 0,
+		uintptr(weight), 0, 0, 0,
+		defaultCharset, 0, 0, clearTypeQuality, 0,
 		uintptr(unsafe.Pointer(face)),
 	)
 	return font
 }
 
-// createControls 创建路径输入框、浏览按钮、方向单选按钮、开始按钮和日志窗口
+// windowsBuild 返回系统内部版本号,用于判断可用的 DWM 特性
+func windowsBuild() uint32 {
+	info := osVersionInfo{size: uint32(unsafe.Sizeof(osVersionInfo{}))}
+	if ret, _, _ := procRtlGetVersion.Call(uintptr(unsafe.Pointer(&info))); ret == 0 {
+		return info.buildNumber
+	}
+	return 0
+}
+
+// applyModernEffects 打开系统原生的现代视觉效果:
+// Win11 启用圆角窗口 + DWM 亚克力材质;Win10 没有可用于 GDI 界面的原生材质接口,
+// 改用自绘的浅色渐变背景。
+func applyModernEffects(hwnd uintptr) {
+	// 界面整体采用浅色设计,固定浅色标题栏,避免系统深色模式下黑白割裂
+	light := int32(0)
+	procDwmSetWindowAttribute.Call(hwnd, dwmwaDarkMode, uintptr(unsafe.Pointer(&light)), unsafe.Sizeof(light))
+
+	if windowsBuild() < win11Build {
+		return
+	}
+
+	corner := int32(dwmcpRound)
+	procDwmSetWindowAttribute.Call(hwnd, dwmwaCorner, uintptr(unsafe.Pointer(&corner)), unsafe.Sizeof(corner))
+
+	backdrop := int32(dwmSbtAcrylic)
+	if hr, _, _ := procDwmSetWindowAttribute.Call(hwnd, dwmwaBackdrop, uintptr(unsafe.Pointer(&backdrop)), unsafe.Sizeof(backdrop)); int32(hr) < 0 {
+		// Win11 21H2 还没有 SYSTEMBACKDROP_TYPE,改用当时的 MICA_EFFECT
+		on := int32(1)
+		if hr, _, _ = procDwmSetWindowAttribute.Call(hwnd, dwmwaMica, uintptr(unsafe.Pointer(&on)), unsafe.Sizeof(on)); int32(hr) < 0 {
+			return
+		}
+	}
+	// 把工作区整体交给 DWM 渲染材质,窗口自身不再填充背景
+	margins := marginStruct{-1, -1, -1, -1}
+	procDwmExtendFrame.Call(hwnd, uintptr(unsafe.Pointer(&margins)))
+	glassEnabled = true
+}
+
+// createControls 创建路径输入框、浏览按钮、方向单选按钮、开始按钮和日志窗口。
+// 标题、说明文字等静态文本直接在 WM_PAINT 里绘制,避免控件背景把毛玻璃盖住。
 func createControls() {
-	editHwnd = newControl("EDIT", "", wsChild|wsVisible|wsBorder|wsTabStop|esAutoHScroll, wsExClientEdge, 135, 18, 365, 28, idPathEdit)
-	newControl("STATIC", labelPath, wsChild|wsVisible|ssCenterImage, 0, 20, 18, 110, 28, 0)
-	browseHwnd = newControl("BUTTON", btnBrowse, wsChild|wsVisible|wsTabStop, 0, 508, 18, 92, 28, idBrowseButton)
-	rightHwnd = newControl("BUTTON", labelRight, wsChild|wsVisible|wsTabStop|wsGroup|bsAutoRadioButton, 0, 46, 107, 170, 26, idRightRadio)
-	leftHwnd = newControl("BUTTON", labelLeft, wsChild|wsVisible|wsTabStop|bsAutoRadioButton, 0, 336, 107, 170, 26, idLeftRadio)
-	startHwnd = newControl("BUTTON", btnStart, wsChild|wsVisible|wsTabStop, 0, 160, 200, 300, 44, idStartButton)
-	newControl("STATIC", labelLog, wsChild|wsVisible|ssCenterImage, 0, 20, 256, 90, 22, 0)
+	editHwnd = newControl("EDIT", "", wsChild|wsVisible|wsTabStop|esAutoHScroll, wsExClientEdge, 28, 116, 452, 34, idPathEdit)
+	browseHwnd = newControlFont("BUTTON", btnBrowse, wsChild|wsVisible|wsTabStop|bsOwnerDraw, 0, 492, 116, 120, 34, idBrowseButton, fontButton)
+
+	rightHwnd = newControl("BUTTON", labelRight, wsChild|wsVisible|wsTabStop|bsAutoRadioButton, 0, 48, 190, 250, 26, idRightRadio)
+	leftHwnd = newControl("BUTTON", labelLeft, wsChild|wsVisible|wsTabStop|bsAutoRadioButton, 0, 348, 190, 250, 26, idLeftRadio)
+
+	startHwnd = newControlFont("BUTTON", btnStart, wsChild|wsVisible|wsTabStop|bsOwnerDraw, 0, 170, 292, 300, 48, idStartButton, fontButton)
+
 	logHwnd = newControl("EDIT", "",
-		wsChild|wsVisible|wsBorder|wsVScroll|esMultiline|esAutoVScroll|esReadOnly,
-		wsExClientEdge, 20, 280, 580, 132, idLogWindow)
+		wsChild|wsVisible|wsVScroll|esMultiline|esAutoVScroll|esReadOnly,
+		wsExClientEdge, 28, 382, 584, 126, idLogWindow)
+
 	procSendMessage.Call(rightHwnd, bmSetCheck, bstChecked, 0)
 	setStatus(statusIdle)
 }
 
-// newControl 创建子控件并套用统一字体
+// newControl 创建使用正文字体的子控件
 func newControl(class, text string, style, exStyle uintptr, x, y, width, height int32, id uintptr) uintptr {
+	return newControlFont(class, text, style, exStyle, x, y, width, height, id, fontBody)
+}
+
+// newControlFont 创建子控件并套用指定字体
+func newControlFont(class, text string, style, exStyle uintptr, x, y, width, height int32, id uintptr, font uintptr) uintptr {
 	className, _ := syscall.UTF16PtrFromString(class)
 	textPtr, _ := syscall.UTF16PtrFromString(text)
 	hwnd, _, _ := procCreateWindowEx.Call(
@@ -389,10 +597,20 @@ func newControl(class, text string, style, exStyle uintptr, x, y, width, height 
 		uintptr(x), uintptr(y), uintptr(width), uintptr(height),
 		mainHwnd, id, instanceHandle, 0,
 	)
-	if hwnd != 0 && uiFont != 0 {
-		procSendMessage.Call(hwnd, wmSetFont, uiFont, 1)
+	if hwnd != 0 && font != 0 {
+		procSendMessage.Call(hwnd, wmSetFont, font, 1)
+	}
+	if hwnd != 0 && style&bsOwnerDraw != 0 {
+		hookButton(hwnd)
 	}
 	return hwnd
+}
+
+// messagePointer 把消息里携带的指针参数还原成指针。
+// 该地址由系统在消息中直接给出、不指向 Go 堆对象,
+// 这里是唯一必须做 uintptr 还原的位置,go vet 的 unsafeptr 检查会误报。
+func messagePointer(lParam uintptr) unsafe.Pointer {
+	return unsafe.Add(nil, lParam)
 }
 
 // wndProc 主窗口消息处理
@@ -402,8 +620,30 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		handleCommand(uint16(wParam&0xFFFF), uint16((wParam>>16)&0xFFFF))
 		return 0
 	case wmPaint:
-		paintWindow(hwnd)
+		var ps paintStruct
+		hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+		if hdc != 0 {
+			paintBackground(hdc)
+			paintLabels(hdc)
+		}
+		procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		return 0
+	case wmPrintClient:
+		// 主题控件会用 WM_PRINTCLIENT 让父窗口画它脚下的背景
+		paintBackground(wParam)
+		return 0
+	case wmEraseBkgnd:
+		if glassEnabled {
+			// 保留 DWM 渲染的毛玻璃,窗口自己不再刷底色
+			return 1
+		}
+		fillGradient(wParam, winRect{0, 0, clientWidth, clientHeight}, clrSurfaceTop, clrSurfaceBottom)
+		return 1
+	case wmCtlColorStatic, wmCtlColorBtn:
+		return controlColor(wParam, lParam)
+	case wmDrawItem:
+		drawOwnedButton((*drawItemStruct)(messagePointer(lParam)))
+		return 1
 	case wmLogLine:
 		flushLogLine()
 		return 0
@@ -413,6 +653,159 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	case wmDestroy:
 		procPostQuitMessage.Call(0)
 		return 0
+	}
+	ret, _, _ := procDefWindowProc.Call(hwnd, uintptr(msg), wParam, lParam)
+	return ret
+}
+
+// controlColor 让单选按钮透出自己的背景,毛玻璃才不会被刷成色块
+func controlColor(hdc, hwnd uintptr) uintptr {
+	if hwnd == logHwnd {
+		// 只读多行 EDIT 也走 WM_CTLCOLORSTATIC,必须给实心画刷,否则文字会残留重影
+		procSetTextColor.Call(hdc, uintptr(clrTextPrimary))
+		return whiteBrush
+	}
+	procSetBkMode.Call(hdc, bkTransparent)
+	procSetTextColor.Call(hdc, uintptr(clrTextPrimary))
+	brush, _, _ := procGetStockObject.Call(nullBrush)
+	return brush
+}
+
+// paintBackground 绘制底色与两张方向卡片
+func paintBackground(hdc uintptr) {
+	if !glassEnabled {
+		fillGradient(hdc, winRect{0, 0, clientWidth, clientHeight}, clrSurfaceTop, clrSurfaceBottom)
+	}
+	for _, card := range optionCards {
+		roundRectFill(hdc, card, cardRadius, clrCard, clrCardBorder)
+	}
+}
+
+// paintLabels 直接绘制标题、说明等静态文字,文字下面不铺任何色块
+func paintLabels(hdc uintptr) {
+	drawText(hdc, windowTitle, titleRect, fontTitle, clrTextPrimary, dtLeft)
+	drawText(hdc, appSubtitle, subtitleRect, fontSmall, clrTextSecondary, dtLeft)
+	drawText(hdc, labelPath, pathLabelRect, fontSmall, clrTextSecondary, dtLeft)
+	drawText(hdc, hintRight, hintRightRect, fontSmall, clrTextSecondary, dtLeft)
+	drawText(hdc, hintLeft, hintLeftRect, fontSmall, clrTextSecondary, dtLeft)
+	drawText(hdc, labelLog, logLabelRect, fontSmall, clrTextSecondary, dtLeft)
+}
+
+// fillGradient 自上而下绘制竖直渐变,让没有毛玻璃时的背景也有层次
+func fillGradient(hdc uintptr, r winRect, top, bottom uint32) {
+	vertices := [2]triVertex{
+		{x: r.left, y: r.top, red: colorChannel(top, 0), green: colorChannel(top, 8), blue: colorChannel(top, 16), alpha: 0xFFFF},
+		{x: r.right, y: r.bottom, red: colorChannel(bottom, 0), green: colorChannel(bottom, 8), blue: colorChannel(bottom, 16), alpha: 0xFFFF},
+	}
+	rect := gradientRect{upperLeft: 0, lowerRight: 1}
+	procGradientFill.Call(hdc,
+		uintptr(unsafe.Pointer(&vertices[0])), 2,
+		uintptr(unsafe.Pointer(&rect)), 1,
+		gradientFillVertical,
+	)
+}
+
+// colorChannel 取出 COLORREF 中的某一路分量并扩展成 TRIVERTEX 需要的 16 位值
+func colorChannel(color uint32, shift uint) uint16 {
+	return uint16((color>>shift)&0xFF) * 0x0101
+}
+
+// roundRectFill 绘制带描边的圆角矩形
+func roundRectFill(hdc uintptr, r winRect, radius int32, fill, border uint32) {
+	brush, _, _ := procCreateSolidBrush.Call(uintptr(fill))
+	pen, _, _ := procCreatePen.Call(psSolid, 1, uintptr(border))
+	oldBrush, _, _ := procSelectObject.Call(hdc, brush)
+	oldPen, _, _ := procSelectObject.Call(hdc, pen)
+	procRoundRect.Call(hdc,
+		uintptr(r.left), uintptr(r.top), uintptr(r.right), uintptr(r.bottom),
+		uintptr(radius*2), uintptr(radius*2),
+	)
+	procSelectObject.Call(hdc, oldBrush)
+	procSelectObject.Call(hdc, oldPen)
+	procDeleteObject.Call(brush)
+	procDeleteObject.Call(pen)
+}
+
+// drawText 在矩形内绘制一行文字,flags 决定左对齐还是居中
+func drawText(hdc uintptr, text string, r winRect, font uintptr, color uint32, flags uintptr) {
+	old, _, _ := procSelectObject.Call(hdc, font)
+	procSetBkMode.Call(hdc, bkTransparent)
+	procSetTextColor.Call(hdc, uintptr(color))
+	ptr, _ := syscall.UTF16PtrFromString(text)
+	procDrawText.Call(hdc,
+		uintptr(unsafe.Pointer(ptr)), ^uintptr(0),
+		uintptr(unsafe.Pointer(&r)),
+		flags|dtVCenter|dtSingleLine|dtNoPrefix,
+	)
+	procSelectObject.Call(hdc, old)
+}
+
+// drawOwnedButton 自绘开始按钮(强调色)与浏览按钮(次要样式)
+func drawOwnedButton(ds *drawItemStruct) {
+	if ds == nil || ds.hdc == 0 {
+		return
+	}
+	r := ds.rcItem
+	disabled := ds.itemState&odsDisabled != 0
+	pressed := ds.itemState&odsSelected != 0
+	hot := buttonHover[ds.hwndItem]
+
+	if ds.ctlID == idStartButton {
+		fill := uint32(clrAccent)
+		switch {
+		case disabled:
+			fill = clrAccentDisabled
+		case pressed:
+			fill = clrAccentPressed
+		case hot:
+			fill = clrAccentHover
+		}
+		roundRectFill(ds.hdc, r, buttonRadius, fill, fill)
+		drawText(ds.hdc, controlText(ds.hwndItem), r, fontButton, clrOnAccent, dtCenter)
+		return
+	}
+
+	fill := uint32(clrCard)
+	switch {
+	case pressed:
+		fill = clrSecondaryDown
+	case hot:
+		fill = clrSecondaryHover
+	}
+	roundRectFill(ds.hdc, r, buttonRadius, fill, clrCardBorder)
+	drawText(ds.hdc, controlText(ds.hwndItem), r, fontButton, clrTextPrimary, dtCenter)
+}
+
+// hookButton 子类化自绘按钮,补上系统不提供的悬停反馈
+func hookButton(hwnd uintptr) {
+	orig, _, _ := procSetWindowLongPtr.Call(hwnd, gwlpWndProc, buttonProc)
+	if orig != 0 {
+		buttonOrigProc[hwnd] = orig
+	}
+}
+
+// subclassButtonProc 处理自绘按钮的鼠标进入/离开
+func subclassButtonProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
+	switch msg {
+	case wmMouseMove:
+		if !buttonHover[hwnd] {
+			buttonHover[hwnd] = true
+			track := trackMouseEvent{cbSize: uint32(unsafe.Sizeof(trackMouseEvent{})), dwFlags: tmeLeave, hwndTrack: hwnd}
+			procTrackMouseEvent.Call(uintptr(unsafe.Pointer(&track)))
+			procInvalidateRect.Call(hwnd, 0, 1)
+		}
+	case wmMouseLeave:
+		if buttonHover[hwnd] {
+			buttonHover[hwnd] = false
+			procInvalidateRect.Call(hwnd, 0, 1)
+		}
+	case wmDestroy:
+		delete(buttonHover, hwnd)
+		delete(buttonOrigProc, hwnd)
+	}
+	if orig, ok := buttonOrigProc[hwnd]; ok {
+		ret, _, _ := procCallWindowProc.Call(orig, hwnd, uintptr(msg), wParam, lParam)
+		return ret
 	}
 	ret, _, _ := procDefWindowProc.Call(hwnd, uintptr(msg), wParam, lParam)
 	return ret
@@ -437,25 +830,6 @@ func handleCommand(id, notify uint16) {
 	case idLeftRadio:
 		procSendMessage.Call(rightHwnd, bmSetCheck, bstUnchecked, 0)
 	}
-}
-
-// paintWindow 绘制两个旋转方向选项的矩形边框
-func paintWindow(hwnd uintptr) {
-	var ps paintStruct
-	hdc, _, _ := procBeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
-	if hdc != 0 {
-		pen, _, _ := procCreatePen.Call(psSolid, 2, clrFrame)
-		old, _, _ := procSelectObject.Call(hdc, pen)
-		for _, box := range optionBoxes {
-			procRectangle.Call(hdc,
-				uintptr(box.left), uintptr(box.top),
-				uintptr(box.right)-1, uintptr(box.bottom)-1,
-			)
-		}
-		procSelectObject.Call(hdc, old)
-		procDeleteObject.Call(pen)
-	}
-	procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 }
 
 // browseFolder 弹出选择文件夹对话框,取消时返回空字符串

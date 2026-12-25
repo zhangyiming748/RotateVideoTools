@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!-- 清单和图标以资源形式编进 exe,修改后需要重新生成资源对象(rsrc 见 https://github.com/akavel/rsrc):
+       rsrc -arch amd64 -manifest app.manifest -ico app.ico -o rsrc_windows_amd64.syso
+       rsrc -arch arm64 -manifest app.manifest -ico app.ico -o rsrc_windows_arm64.syso
+     清单缺失时控件会退回 Windows 经典样式(灰色 3D 按钮、方角输入框)。 -->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="RotateVideoTools" version="1.0.0.0" processorArchitecture="*"/>
+  <description>视频旋转工具</description>
+  <!-- 引用 comctl32 v6,让按钮、单选按钮、输入框使用 Windows 原生视觉样式 -->
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">system</dpiAwareness>
+    </windowsSettings>
+  </application>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 / 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+      <!-- Windows 8.1 -->
+      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/>
+    </application>
+  </compatibility>
+</assembly>
