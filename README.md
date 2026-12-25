@@ -1,0 +1,2 @@
+# RotateVideoTools
+专门用于Windows的GUI旋转视频工具
