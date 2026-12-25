@@ -1,0 +1,66 @@
+name: Build Windows EXE
+
+on:
+  push:
+
+permissions:
+  contents: write
+
+env:
+  CGO_ENABLED: "0"
+  GOOS: windows
+
+jobs:
+  build:
+    name: Build windows/${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build
+        env:
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          go build -trimpath -ldflags "-H windowsgui" \
+            -o "RotateVideoTools-windows-${GOARCH}.exe" .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: exe-${{ matrix.arch }}
+          path: RotateVideoTools-windows-${{ matrix.arch }}.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish release (overwrite)
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Overwrite "latest" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # 先删掉旧的 latest 发布和标签,保证 Release 里始终只有一份最新产物
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest dist/*.exe \
+            --target "${{ github.sha }}" \
+            --title "Latest Build" \
+            --notes "自动构建 · 提交 ${GITHUB_SHA}"
