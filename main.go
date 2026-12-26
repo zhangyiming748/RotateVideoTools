@@ -535,7 +535,7 @@ func main() {
 }
 
 // hideOwnConsole 给进程分配一个隐藏的控制台窗口。
-// 子进程(ffmpeg、mediainfo 等控制台程序)会复用这个控制台,
+// 子进程(ffmpeg 等控制台程序)会复用这个控制台,
 // 从而不再各自弹出一个空白的黑色终端窗口。
 func hideOwnConsole() {
 	if hwnd, _, _ := procGetConsoleWindow.Call(); hwnd != 0 {

@@ -1,9 +1,8 @@
-// Package rotate 提供视频旋转功能。
+// Package core 提供视频旋转功能。
 //
 // 本文件不引用 archive 包的任何符号,可以整份复制到其它项目直接使用。
-// 唯一的外部依赖是 github.com/zhangyiming748/stand(用于带进度条地执行命令),
-// 若目标项目没有该依赖,把 runFFmpeg 里的 stand.ExecCommandWithBar 换成
-// cmd.Stdout = os.Stdout; cmd.Stderr = os.Stderr; cmd.Run() 即可。
+// 视频查找依赖 github.com/zhangyiming748/finder;实际转码只要求系统安装 ffmpeg,
+// 不依赖 mediainfo、ffprobe,也不需要预先读取视频总帧数。
 package core
 
 import (
@@ -17,7 +16,6 @@ import (
 	"syscall"
 
 	"github.com/zhangyiming748/finder"
-	"github.com/zhangyiming748/stand"
 )
 
 // 可用的旋转方向
@@ -78,12 +76,10 @@ func RotateVideosWithStop(src string, direction string, shouldStop func() bool) 
 	return stopped
 }
 
-// RotateVideo 把视频顺时针或逆时针旋转 90 度后替换原文件。
+// rotateVideo 把视频顺时针或逆时针旋转 90 度后替换原文件。
 // direction 取 ToRight 或 ToLeft;视频优先使用可用的硬件编码器,全部不可用时回退 libx264。
 func rotateVideo(src string, direction string) {
 	var args []string
-	tmp_name := strings.Replace(src, filepath.Ext(src), "_rotate.mp4", 1)
-	args = append(args, "-i", src)
 	switch direction {
 	case ToRight:
 		args = append(args, "-vf", "transpose=1")
@@ -93,6 +89,15 @@ func rotateVideo(src string, direction string) {
 		log.Printf("请输入正确的旋转方向:%s\n", direction)
 		return
 	}
+
+	ext := filepath.Ext(src)
+	base := strings.TrimSuffix(src, ext)
+	tmpName := base + "_rotate.mp4"
+	outputName := base + ".mp4"
+
+	// -nostdin 防止 ffmpeg 等待键盘输入;-y 允许覆盖上次失败留下的临时文件。
+	// 日志只保留警告和错误,不输出实时 frame= 进度,因此无需读取视频总帧数。
+	args = append([]string{"-nostdin", "-y", "-hide_banner", "-loglevel", "warning", "-i", src}, args...)
 	if hasEncoder(encoderNVENC) {
 		// NVIDIA NVENC: 使用高质量预设,CRF模式保持画质
 		args = append(args, "-c:v", "h264_nvenc")
@@ -126,25 +131,30 @@ func rotateVideo(src string, direction string) {
 	args = append(args, "-application", "audio")
 	args = append(args, "-af", opusStereoDownmix)
 	args = append(args, "-map_chapters", "-1")
-	args = append(args, tmp_name)
+	args = append(args, tmpName)
 	cmd := newFFmpegCommand(args...)
+	cmd.Stdout = log.Writer()
+	cmd.Stderr = log.Writer()
 	log.Printf("开始执行命令:%s\n", cmd.String())
-	if err := stand.ExecCommandWithBar(cmd, src); err != nil {
-		log.Printf("旋转失败:%v\n", err)
+	if err := cmd.Run(); err != nil {
+		log.Printf("旋转失败:%s (%v)\n", src, err)
 		return
 	}
-	// 检查转换后的文件是否为0字节,如果是则说明FFmpeg实际执行失败
-	checkOutputFileValid(tmp_name)
+	// 即使进程返回成功,也要确认临时文件存在且非空,失败时保留源文件。
+	if err := checkOutputFileValid(tmpName); err != nil {
+		log.Printf("旋转失败:%s (%v)\n", src, err)
+		return
+	}
 	/*
 		1. 删除旧文件
 		2. 临时文件改为旧文件的文件名
 	*/
 	if err := os.Remove(src); err != nil {
 		log.Printf("删除源文件失败:%v\n", err)
-	} else {
-		if err := os.Rename(tmp_name, strings.Replace(src, filepath.Ext(src), ".mp4", 1)); err != nil {
-			log.Printf("重命名文件失败:%v\n", err)
-		}
+		return
+	}
+	if err := os.Rename(tmpName, outputName); err != nil {
+		log.Printf("重命名文件失败:%v\n", err)
 	}
 }
 
@@ -161,16 +171,15 @@ func hasEncoder(name string) bool {
 	return strings.Contains(ffmpegEncoders, name)
 }
 
-// checkOutputFileValid 检查输出文件是否有效(非0字节)
-// 如果文件大小为0,说明FFmpeg实际执行失败但未返回错误码
-func checkOutputFileValid(dst string) {
+// checkOutputFileValid 检查输出文件是否存在且非空。
+// 即使 FFmpeg 返回 0,缺失或 0 字节的输出也不能用于替换源文件。
+func checkOutputFileValid(dst string) error {
 	dstInfo, err := os.Stat(dst)
 	if err != nil {
-		log.Fatalf("无法获取目标文件信息:%v\n", err)
+		return err
 	}
 	if dstInfo.Size() == 0 {
-		log.Printf("错误:转换后的文件大小为0字节,说明FFmpeg执行失败但未返回错误码\n")
-		log.Printf("目标文件: %s\n", dst)
-		panic(fmt.Sprintf("FFmpeg转换失败:输出文件 %s 大小为0字节", dst))
+		return fmt.Errorf("输出文件为 0 字节:%s", dst)
 	}
+	return nil
 }
