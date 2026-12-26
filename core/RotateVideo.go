@@ -51,14 +51,31 @@ func newFFmpegCommand(args ...string) *exec.Cmd {
 	return cmd
 }
 
+// RotateVideos 处理文件夹中的全部视频。
 func RotateVideos(src string, direction string) {
+	RotateVideosWithStop(src, direction, nil)
+}
+
+// RotateVideosWithStop 在开始处理下一个视频前检查 shouldStop。
+// 终止请求不会中断正在执行的 ffmpeg,当前视频完成转换和文件替换后才会停止。
+// 返回值表示是否因终止请求跳过了尚未处理的视频。
+func RotateVideosWithStop(src string, direction string, shouldStop func() bool) bool {
 	videos := finder.FindAllVideos(src)
 	log.Printf("共找到 %d 个视频\n", len(videos))
+	stopped := false
 	for i, video := range videos {
+		if shouldStop != nil && shouldStop() {
+			log.Printf("收到终止请求,跳过剩余 %d 个视频\n", len(videos)-i)
+			stopped = true
+			break
+		}
 		log.Printf("开始旋转第 %d/%d 个视频:%s\n", i+1, len(videos), video)
 		rotateVideo(video, direction)
 	}
-	log.Printf("全部处理完成\n")
+	if !stopped {
+		log.Printf("全部处理完成\n")
+	}
+	return stopped
 }
 
 // RotateVideo 把视频顺时针或逆时针旋转 90 度后替换原文件。

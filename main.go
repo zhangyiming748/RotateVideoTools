@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -19,22 +20,26 @@ import (
 )
 
 const (
-	windowTitle  = "视频旋转工具"
-	appSubtitle  = "批量把文件夹里的视频旋转 90°,优先使用显卡硬件编码"
-	btnBrowse    = "浏览"
-	btnStart     = "开始执行"
-	btnRunning   = "处理中..."
-	labelPath    = "视频文件夹"
-	labelRight   = "顺时针旋转 90°"
-	hintRight    = "画面顶部会转到右侧"
-	labelLeft    = "逆时针旋转 90°"
-	hintLeft     = "画面顶部会转到左侧"
-	labelLog     = "运行日志"
-	statusIdle   = "等待开始,请选择文件夹后点击“开始执行”"
-	statusDone   = "执行完毕"
-	logMaxLines  = 500
-	cardRadius   = 10
-	buttonRadius = 8
+	windowTitle    = "视频旋转工具"
+	appSubtitle    = "批量把文件夹里的视频旋转 90°,优先使用显卡硬件编码"
+	btnBrowse      = "浏览"
+	btnStart       = "开始执行"
+	btnRunning     = "处理中..."
+	btnStop        = "终止"
+	btnStopping    = "正在终止..."
+	statusStopping = "已收到终止请求,等待当前视频处理并替换完成..."
+	statusStopped  = "已终止,剩余视频未处理"
+	labelPath      = "视频文件夹"
+	labelRight     = "顺时针旋转 90°"
+	hintRight      = "画面顶部会转到右侧"
+	labelLeft      = "逆时针旋转 90°"
+	hintLeft       = "画面顶部会转到左侧"
+	labelLog       = "运行日志"
+	statusIdle     = "等待开始,请选择文件夹后点击“开始执行”"
+	statusDone     = "执行完毕"
+	logMaxLines    = 500
+	cardRadius     = 10
+	buttonRadius   = 8
 )
 
 // 界面配色,COLORREF 为 0x00BBGGRR
@@ -174,6 +179,7 @@ const (
 	idLeftRadio    = 1004
 	idStartButton  = 1005
 	idLogWindow    = 1006
+	idStopButton   = 1007
 )
 
 var (
@@ -268,8 +274,10 @@ var (
 	rightHwnd      uintptr
 	leftHwnd       uintptr
 	startHwnd      uintptr
+	stopHwnd       uintptr
 	logHwnd        uintptr
 	running        bool
+	stopRequested  atomic.Bool
 )
 
 // 当前缩放比例:uiDpi 为窗口所在显示器的 DPI,uiScale 为相对 96 DPI 的倍数
@@ -324,6 +332,7 @@ type uiLayout struct {
 	radios    [2]winRect
 	hints     [2]winRect
 	start     winRect
+	stop      winRect
 	logLabel  winRect
 	log       winRect
 }
@@ -632,7 +641,7 @@ func rebuildFonts() {
 			procSendMessage.Call(hwnd, wmSetFont, fontBody, 1)
 		}
 	}
-	for _, hwnd := range []uintptr{browseHwnd, startHwnd} {
+	for _, hwnd := range []uintptr{browseHwnd, startHwnd, stopHwnd} {
 		if hwnd != 0 {
 			procSendMessage.Call(hwnd, wmSetFont, fontButton, 1)
 		}
@@ -679,8 +688,13 @@ func computeLayout(cx, cy int32) uiLayout {
 		l.hints[i] = winRect{card.left + sc(20), sc(220), card.right - sc(20), sc(240)}
 	}
 
-	startWidth := sc(300)
-	l.start = winRect{(cx - startWidth) / 2, sc(292), (cx-startWidth)/2 + startWidth, sc(340)}
+	startWidth := sc(220)
+	stopWidth := sc(120)
+	buttonGap := sc(12)
+	buttonsWidth := startWidth + buttonGap + stopWidth
+	buttonsLeft := (cx - buttonsWidth) / 2
+	l.start = winRect{buttonsLeft, sc(292), buttonsLeft + startWidth, sc(340)}
+	l.stop = winRect{l.start.right + buttonGap, sc(292), l.start.right + buttonGap + stopWidth, sc(340)}
 	l.logLabel = winRect{pad, sc(358), cx - pad, sc(378)}
 	// 日志框占据剩余高度,窗口最大化时自然变高
 	l.log = winRect{pad, sc(382), cx - pad, cy - pad}
@@ -707,6 +721,7 @@ func applyLayout() {
 	moveControl(rightHwnd, lay.radios[0])
 	moveControl(leftHwnd, lay.radios[1])
 	moveControl(startHwnd, lay.start)
+	moveControl(stopHwnd, lay.stop)
 	moveControl(logHwnd, lay.log)
 	procInvalidateRect.Call(mainHwnd, 0, 1)
 }
@@ -760,6 +775,8 @@ func createControls() {
 	leftHwnd = newControl("BUTTON", labelLeft, wsChild|wsVisible|wsTabStop|bsAutoRadioButton, 0, 0, 0, 0, 0, idLeftRadio)
 
 	startHwnd = newControlFont("BUTTON", btnStart, wsChild|wsVisible|wsTabStop|bsOwnerDraw, 0, 0, 0, 0, 0, idStartButton, fontButton)
+	stopHwnd = newControlFont("BUTTON", btnStop, wsChild|wsVisible|wsTabStop|bsOwnerDraw, 0, 0, 0, 0, 0, idStopButton, fontButton)
+	procEnableWindow.Call(stopHwnd, 0)
 
 	logHwnd = newControl("EDIT", "",
 		wsChild|wsVisible|wsVScroll|esMultiline|esAutoVScroll|esReadOnly,
@@ -847,7 +864,7 @@ func wndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		flushLogLine()
 		return 0
 	case wmRunDone:
-		finishRotate()
+		finishRotate(wParam != 0)
 		return 0
 	case wmDestroy:
 		procPostQuitMessage.Call(0)
@@ -978,14 +995,18 @@ func drawOwnedButton(ds *drawItemStruct) {
 	}
 
 	fill := uint32(clrCard)
+	textColor := uint32(clrTextPrimary)
 	switch {
+	case disabled:
+		fill = clrSecondaryDown
+		textColor = clrTextSecondary
 	case pressed:
 		fill = clrSecondaryDown
 	case hot:
 		fill = clrSecondaryHover
 	}
 	roundRectFill(ds.hdc, r, radius, fill, clrCardBorder)
-	drawText(ds.hdc, controlText(ds.hwndItem), r, fontButton, clrTextPrimary, dtCenter)
+	drawText(ds.hdc, controlText(ds.hwndItem), r, fontButton, textColor, dtCenter)
 }
 
 // hookButton 子类化自绘按钮,补上系统不提供的悬停反馈
@@ -1036,6 +1057,8 @@ func handleCommand(id, notify uint16) {
 		}
 	case idStartButton:
 		startRotate()
+	case idStopButton:
+		requestStop()
 	case idRightRadio:
 		// 只取消另一个按钮,被点击的按钮由系统自动选中,避免重入自身
 		procSendMessage.Call(leftHwnd, bmSetCheck, bstUnchecked, 0)
@@ -1087,22 +1110,46 @@ func startRotate() {
 	if isChecked(leftHwnd) {
 		direction = core.ToLeft
 	}
+	stopRequested.Store(false)
 	running = true
 	procEnableWindow.Call(startHwnd, 0)
+	procEnableWindow.Call(stopHwnd, 1)
 	setControlText(startHwnd, btnRunning)
+	setControlText(stopHwnd, btnStop)
 	setStatus("正在处理,请稍候...")
 	go func() {
-		core.RotateVideos(src, direction)
-		procPostMessage.Call(mainHwnd, wmRunDone, 0, 0)
+		stopped := core.RotateVideosWithStop(src, direction, stopRequested.Load)
+		result := uintptr(0)
+		if stopped {
+			result = 1
+		}
+		procPostMessage.Call(mainHwnd, wmRunDone, result, 0)
 	}()
 }
 
+// requestStop 只设置终止标记,不结束 ffmpeg,也不直接修改后台任务状态
+func requestStop() {
+	if !running || stopRequested.Load() {
+		return
+	}
+	stopRequested.Store(true)
+	procEnableWindow.Call(stopHwnd, 0)
+	setControlText(stopHwnd, btnStopping)
+	setStatus(statusStopping)
+}
+
 // finishRotate 任务结束后恢复界面状态
-func finishRotate() {
+func finishRotate(stopped bool) {
 	running = false
 	procEnableWindow.Call(startHwnd, 1)
+	procEnableWindow.Call(stopHwnd, 0)
 	setControlText(startHwnd, btnStart)
-	setStatus(statusDone)
+	setControlText(stopHwnd, btnStop)
+	if stopped {
+		setStatus(statusStopped)
+	} else {
+		setStatus(statusDone)
+	}
 }
 
 // flushLogLine 把新增日志刷新到日志窗口,并滚动到最底部
