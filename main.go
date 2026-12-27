@@ -5,7 +5,6 @@
 package main
 
 import (
-	"io"
 	"log"
 	"math"
 	"os"
@@ -449,9 +448,9 @@ func main() {
 	runtime.LockOSThread()
 
 	log.SetFlags(0)
-	// statusWriter 必须放在前面:io.MultiWriter 遇到第一个写失败的 writer 就会中断,
-	// 而 GUI 程序没有控制台,os.Stderr 是无效句柄
-	log.SetOutput(io.MultiWriter(statusWriter{}, os.Stderr))
+	// Windows GUI 程序可能没有有效的 stderr 句柄。日志只交给界面 writer,
+	// 不能同时写 os.Stderr,否则 exec.Cmd 会把输出复制错误当成命令执行失败。
+	log.SetOutput(statusWriter{})
 	hideOwnConsole()
 
 	procCoInitialize.Call(0)

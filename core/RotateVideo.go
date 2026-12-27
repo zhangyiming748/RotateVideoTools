@@ -35,6 +35,10 @@ const (
 // 通过 pan 滤镜显式降级为立体声,表达式中不存在的声道自动按 0 处理,不影响原有的立体声/单声道输入
 const opusStereoDownmix = "pan=stereo|c0=FL+0.5*FC+0.5*BL+0.5*SL|c1=FR+0.5*FC+0.5*BR+0.5*SR"
 
+// rotateTempSuffix 是转码中间文件的固定后缀。扫描批量任务时必须跳过这些文件,
+// 否则上次失败留下的中间成品会被当成新视频再次旋转。
+const rotateTempSuffix = "_rotate.mp4"
+
 // ffmpegEncoders 缓存 ffmpeg -encoders 的输出,避免每个编码器判断都重新启动一次进程
 var (
 	ffmpegEncodersOnce sync.Once
@@ -58,27 +62,45 @@ func RotateVideos(src string, direction string) {
 // 终止请求不会中断正在执行的 ffmpeg,当前视频完成转换和文件替换后才会停止。
 // 返回值表示是否因终止请求跳过了尚未处理的视频。
 func RotateVideosWithStop(src string, direction string, shouldStop func() bool) bool {
-	videos := finder.FindAllVideos(src)
+	found := finder.FindAllVideos(src)
+	videos := make([]string, 0, len(found))
+	for _, video := range found {
+		if strings.HasSuffix(strings.ToLower(video), rotateTempSuffix) {
+			log.Printf("跳过未完成替换的临时文件:%s\n", video)
+			continue
+		}
+		videos = append(videos, video)
+	}
 	log.Printf("共找到 %d 个视频\n", len(videos))
 	stopped := false
+	succeeded := 0
+	failed := 0
+	remaining := 0
 	for i, video := range videos {
 		if shouldStop != nil && shouldStop() {
-			log.Printf("收到终止请求,跳过剩余 %d 个视频\n", len(videos)-i)
+			remaining = len(videos) - i
+			log.Printf("收到终止请求,跳过剩余 %d 个视频\n", remaining)
 			stopped = true
 			break
 		}
 		log.Printf("开始旋转第 %d/%d 个视频:%s\n", i+1, len(videos), video)
-		rotateVideo(video, direction)
+		if rotateVideo(video, direction) {
+			succeeded++
+		} else {
+			failed++
+		}
 	}
-	if !stopped {
-		log.Printf("全部处理完成\n")
+	if stopped {
+		log.Printf("已停止:成功替换 %d 个,失败或跳过 %d 个,未开始 %d 个\n", succeeded, failed, remaining)
+	} else {
+		log.Printf("全部处理结束:成功替换 %d 个,失败或跳过 %d 个\n", succeeded, failed)
 	}
 	return stopped
 }
 
 // rotateVideo 把视频顺时针或逆时针旋转 90 度后替换原文件。
 // direction 取 ToRight 或 ToLeft;视频优先使用可用的硬件编码器,全部不可用时回退 libx264。
-func rotateVideo(src string, direction string) {
+func rotateVideo(src string, direction string) bool {
 	var args []string
 	switch direction {
 	case ToRight:
@@ -87,13 +109,23 @@ func rotateVideo(src string, direction string) {
 		args = append(args, "-vf", "transpose=2")
 	default:
 		log.Printf("请输入正确的旋转方向:%s\n", direction)
-		return
+		return false
 	}
 
 	ext := filepath.Ext(src)
 	base := strings.TrimSuffix(src, ext)
-	tmpName := base + "_rotate.mp4"
+	tmpName := base + rotateTempSuffix
 	outputName := base + ".mp4"
+	if strings.EqualFold(ext, ".mp4") {
+		// 保留源路径的实际大小写,替换完成后不能再把它当作其他格式的旧文件删除。
+		outputName = src
+	} else if _, err := os.Stat(outputName); err == nil {
+		log.Printf("目标文件已存在,为避免覆盖而跳过:%s\n", outputName)
+		return false
+	} else if !os.IsNotExist(err) {
+		log.Printf("检查目标文件失败:%s (%v)\n", outputName, err)
+		return false
+	}
 
 	// -nostdin 防止 ffmpeg 等待键盘输入;-y 允许覆盖上次失败留下的临时文件。
 	// 日志只保留警告和错误,不输出实时 frame= 进度,因此无需读取视频总帧数。
@@ -133,29 +165,50 @@ func rotateVideo(src string, direction string) {
 	args = append(args, "-map_chapters", "-1")
 	args = append(args, tmpName)
 	cmd := newFFmpegCommand(args...)
-	cmd.Stdout = log.Writer()
-	cmd.Stderr = log.Writer()
+	cmd.Stdout = safeLogWriter{}
+	cmd.Stderr = safeLogWriter{}
 	log.Printf("开始执行命令:%s\n", cmd.String())
 	if err := cmd.Run(); err != nil {
 		log.Printf("旋转失败:%s (%v)\n", src, err)
-		return
+		return false
 	}
 	// 即使进程返回成功,也要确认临时文件存在且非空,失败时保留源文件。
 	if err := checkOutputFileValid(tmpName); err != nil {
 		log.Printf("旋转失败:%s (%v)\n", src, err)
-		return
+		return false
 	}
-	/*
-		1. 删除旧文件
-		2. 临时文件改为旧文件的文件名
-	*/
-	if err := os.Remove(src); err != nil {
-		log.Printf("删除源文件失败:%v\n", err)
-		return
-	}
+	// 转码完成后立刻替换当前文件,不等待整批任务结束。
+	// Windows 的 os.Rename 使用替换语义,对同名 .mp4 可直接替换;
+	// 其他格式则在改名成功后再删除旧容器文件。
 	if err := os.Rename(tmpName, outputName); err != nil {
-		log.Printf("重命名文件失败:%v\n", err)
+		log.Printf("恢复文件名失败:%s -> %s (%v)\n", tmpName, outputName, err)
+		return false
 	}
+	if !strings.EqualFold(src, outputName) {
+		if err := os.Remove(src); err != nil {
+			log.Printf("新文件已恢复为 %s,但删除旧格式源文件失败:%s (%v)\n", outputName, src, err)
+			return false
+		}
+	}
+	if info, err := os.Stat(outputName); err != nil || info.Size() == 0 {
+		log.Printf("文件替换后校验失败:%s (%v)\n", outputName, err)
+		return false
+	}
+	log.Printf("本文件处理完成并已恢复文件名:%s\n", outputName)
+	return true
+}
+
+// safeLogWriter 把 FFmpeg 输出写入日志,但始终向 os/exec 报告写入成功。
+// 日志只是辅助信息;日志管道或 GUI writer 出错不能影响转码结果判定。
+type safeLogWriter struct{}
+
+func (safeLogWriter) Write(p []byte) (int, error) {
+	for _, line := range strings.Split(strings.TrimRight(string(p), "\r\n"), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			log.Print(line)
+		}
+	}
+	return len(p), nil
 }
 
 // hasEncoder 判断当前 FFmpeg 构建是否包含指定编码器
