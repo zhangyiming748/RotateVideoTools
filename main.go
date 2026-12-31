@@ -8,6 +8,7 @@ import (
 	"log"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -179,6 +180,14 @@ const (
 	idStartButton  = 1005
 	idLogWindow    = 1006
 	idStopButton   = 1007
+)
+
+// 外部依赖的下载地址与说明,显示在自检弹窗里
+const (
+	ffmpegDownloadPage    = "https://www.gyan.dev/ffmpeg/builds/"
+	ffmpegDownloadHint    = "下载 release essentials 的 zip 包,解压后取 bin 文件夹里的 ffmpeg.exe"
+	mediaInfoDownloadPage = "https://mediaarea.net/zh-CN/MediaInfo/Download/Windows"
+	mediaInfoDownloadHint = "下载 CLI 版本(不是 GUI 版),解压后取 mediainfo.exe"
 )
 
 var (
@@ -453,6 +462,11 @@ func main() {
 	log.SetOutput(statusWriter{})
 	hideOwnConsole()
 
+	// 启动自检:缺 ffmpeg 直接弹窗说明并退出,不带着一个必然失败的程序进界面
+	if !checkDependencies() {
+		os.Exit(1)
+	}
+
 	procCoInitialize.Call(0)
 
 	hInstance, _, _ := procGetModuleHandle.Call(0)
@@ -531,6 +545,104 @@ func main() {
 		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
 		procDispatchMessage.Call(uintptr(unsafe.Pointer(&msg)))
 	}
+}
+
+// checkDependencies 在窗口出现之前确认外部工具是否可用。
+// 缺 ffmpeg 属于致命问题:弹窗给出安装说明后退出,不让用户进到一个必然失败的界面;
+// 缺 mediainfo 只是没有进度条,提示一次后继续运行。
+func checkDependencies() bool {
+	core.PrependExeDir()
+	problems := core.CheckDependencies()
+	var missing []core.DepProblem
+	for _, p := range problems {
+		if p.NeedIt {
+			missing = append(missing, p)
+		}
+	}
+	if len(missing) > 0 {
+		// 有致命问题时把缺的次要工具也一起列出,让用户一次装齐,不必来回两趟
+		showDependencyHelp(problems)
+		return false
+	}
+	if len(problems) > 0 {
+		showOptionalNote()
+	}
+	return true
+}
+
+// showDependencyHelp 弹出缺少组件时的说明:缺什么、去哪下载、放在哪个文件夹、环境变量怎么配。
+// 每行都手工断过,避免消息框自动折行把句子和路径拆得七零八落。
+func showDependencyHelp(problems []core.DepProblem) {
+	var b strings.Builder
+	b.WriteString("本程序需要下面的外部工具,但这台电脑上还不能用:\r\n\r\n")
+	for _, p := range problems {
+		line := "    " + p.Tool + ": " + p.Problem + "\r\n"
+		b.WriteString(line)
+	}
+
+	b.WriteString("\r\n一、下载(都是免费软件)\r\n")
+	for _, p := range problems {
+		switch p.Tool {
+		case core.ToolFFmpeg:
+			block := "    ffmpeg\r\n    " + ffmpegDownloadPage + "\r\n    " + ffmpegDownloadHint + "\r\n\r\n"
+			b.WriteString(block)
+		case core.ToolMediaInfo:
+			block := "    mediainfo\r\n    " + mediaInfoDownloadPage + "\r\n    " + mediaInfoDownloadHint + "\r\n\r\n"
+			b.WriteString(block)
+		}
+	}
+
+	b.WriteString("二、放到哪里(两种方式选一种)\r\n\r\n")
+	b.WriteString("方式一:不用改环境变量(推荐)\r\n")
+	b.WriteString("    把 ")
+	b.WriteString(toolFiles(problems))
+	b.WriteString(" 直接放进\r\n")
+	b.WriteString("    本程序所在的文件夹:\r\n")
+	b.WriteString("    ")
+	b.WriteString(appDir())
+	b.WriteString("\r\n")
+	b.WriteString("    放好后重新双击本程序即可。\r\n\r\n")
+	b.WriteString("方式二:装进系统,以后所有程序都能用\r\n")
+	b.WriteString("    1. 把解压出来的文件夹挪到固定位置,\r\n")
+	b.WriteString("       例如 C:\\Tools\\ffmpeg\r\n")
+	b.WriteString("    2. 按 Win+R 打开\"运行\",输入 sysdm.cpl 回车\r\n")
+	b.WriteString("    3. 依次点\"高级\" → \"环境变量\"\r\n")
+	b.WriteString("    4. 在下面的\"系统变量\"里找到 Path,双击打开\r\n")
+	b.WriteString("    5. 点\"新建\",粘贴 exe 所在的目录,\r\n")
+	b.WriteString("       例如 C:\\Tools\\ffmpeg\\bin\r\n")
+	b.WriteString("    6. 一路点\"确定\",再重新打开本程序\r\n")
+	b.WriteString("       (已经开着的窗口不会生效)")
+
+	showWarning(b.String())
+}
+
+// showOptionalNote 提示缺少 mediainfo:只是没有进度条,不影响旋转结果
+func showOptionalNote() {
+	showWarning("没有找到 mediainfo.exe,进度条不会显示。\r\n" +
+		"视频仍然可以正常旋转,结果不受影响。\r\n\r\n" +
+		"想补上的话:\r\n" +
+		"1. 打开 " + mediaInfoDownloadPage + "\r\n" +
+		"2. " + mediaInfoDownloadHint + "\r\n" +
+		"3. 把 mediainfo.exe 放进本程序所在的文件夹:\r\n" +
+		"   " + appDir())
+}
+
+// appDir 返回本程序所在目录,弹窗里用它告诉用户 exe 应该放在哪
+func appDir() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return "(本程序所在文件夹)"
+	}
+	return filepath.Dir(exe)
+}
+
+// toolFiles 把缺失的工具拼成 "ffmpeg.exe 和 mediainfo.exe" 这样的说明
+func toolFiles(problems []core.DepProblem) string {
+	names := make([]string, 0, len(problems))
+	for _, p := range problems {
+		names = append(names, p.Tool+".exe")
+	}
+	return strings.Join(names, " 和 ")
 }
 
 // hideOwnConsole 给进程分配一个隐藏的控制台窗口。
